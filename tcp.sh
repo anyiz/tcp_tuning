@@ -1,5 +1,5 @@
 #!/bin/bash
-# TCP 网络优化 v2.1 | Debian 12/13 amd64 | 本文件包含全部 Python 源码
+# TCP 网络优化 v3.0 | Debian 12/13 amd64 | 本文件包含全部 Python 源码
 set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -14,6 +14,7 @@ if [[ ! -x /usr/bin/python3 ]]; then
     apt-get install -y --no-install-recommends --no-remove python3
 fi
 /usr/bin/python3 -IB -c 'import sys;sys.exit(sys.version_info<(3,9))' || fail '需要 Python 3.9 或以上版本'
+[[ ! -e /var/lib/relay-tune/rate-trial.json ]] || fail '请先用 tcp2 选 14 恢复进行中的试验'
 base=/usr/local/lib/relay-tcp-menu
 launcher=/usr/local/sbin/tcp2
 [[ ! -L $base && ! -L $launcher ]] || fail '安装路径异常'
@@ -23,7 +24,7 @@ install -d -m 700 "$base"
 touch "$base/.managed"
 mkdir -p /usr/local/sbin
 tmp=$(mktemp -d "$base/.new.XXXXXXXX")
-trap 'rm -f -- "$tmp/core.py" "$tmp/menu.py" "$tmp/duplex.py" "$tmp/tcp2"; rmdir -- "$tmp" 2>/dev/null || true' EXIT
+trap 'rm -f -- "$tmp/core.py" "$tmp/menu.py" "$tmp/duplex.py" "$tmp/shaper.py" "$tmp/compare.py" "$tmp/tcp2"; rmdir -- "$tmp" 2>/dev/null || true' EXIT
 cat > "$tmp/core.py" <<'PY_CORE'
 #!/usr/bin/env python3
 """JP/US relay and landing TCP tuning. Python 3.9+, Debian x86_64, systemd + GRUB.
@@ -50,7 +51,9 @@ import tempfile
 import time
 from pathlib import Path as P
 
-os.environ.update(LC_ALL="C", PATH="/usr/sbin:/usr/bin:/sbin:/bin", DEBIAN_FRONTEND="noninteractive")
+os.environ.update(
+    LC_ALL="C", PATH="/usr/sbin:/usr/bin:/sbin:/bin", DEBIAN_FRONTEND="noninteractive"
+)
 ROOT = P("/var/lib/relay-tune")
 GRUB = P("/etc/default/grub.d/99-relay-tune.cfg")
 CFG = P("/boot/grub/grub.cfg")
@@ -70,9 +73,16 @@ def need(ok, msg):
 
 def cmd(*args, ok=True, timeout=120):
     r = subprocess.run(
-        list(map(str, args)), capture_output=True, check=False, text=True, timeout=timeout
+        list(map(str, args)),
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=timeout,
     )
-    need(not ok or not r.returncode, str(args[0]) + " failed: " + (r.stdout + r.stderr)[-1400:])
+    need(
+        not ok or not r.returncode,
+        str(args[0]) + " failed: " + (r.stdout + r.stderr)[-1400:],
+    )
     return r.stdout.strip()
 
 
@@ -104,7 +114,9 @@ def sha(p):
 
 def isa():
     sets = [
-        set(l.split(":")[1].split()) for l in read("/proc/cpuinfo").splitlines() if l.startswith("flags")
+        set(l.split(":")[1].split())
+        for l in read("/proc/cpuinfo").splitlines()
+        if l.startswith("flags")
     ]
     flags = set.intersection(*sets) if sets else set()
     if not {"cx16", "lahf_lm", "popcnt", "pni", "ssse3", "sse4_1", "sse4_2"} <= flags:
@@ -149,7 +161,8 @@ def repo(d, branch, level):
     key = d / "key.gpg"
     put(key, base64.b64decode(KEY))
     need(
-        sha(key) == "58d4d6d3ce3a53b12037250a24b7ade62bbf9828c2346ff7ddc8ea1bc84388d6", "bad public key"
+        sha(key) == "58d4d6d3ce3a53b12037250a24b7ade62bbf9828c2346ff7ddc8ea1bc84388d6",
+        "bad public key",
     )
     dist = f"dists/{branch}/"
     sig = d / "InRelease"
@@ -165,12 +178,18 @@ def repo(d, branch, level):
     ).timestamp()
     need(-86400 < time.time() - stamp < 45 * 86400, "stale metadata or bad clock")
     ix = "main/binary-amd64/Packages.gz"
-    digest = re.search(r"^ ([0-9a-f]{64})\s+\d+ " + re.escape(ix) + "$", vr, re.MULTILINE)[1]
+    digest = re.search(
+        r"^ ([0-9a-f]{64})\s+\d+ " + re.escape(ix) + "$", vr, re.MULTILINE
+    )[1]
     pkgs = d / "Packages.gz"
     fetch(dist + ix, pkgs)
     need(sha(pkgs) == digest, "package index hash mismatch")
     records = [
-        dict(l.split(": ", 1) for l in b.splitlines() if ": " in l and not l.startswith(" "))
+        dict(
+            l.split(": ", 1)
+            for l in b.splitlines()
+            if ": " in l and not l.startswith(" ")
+        )
         for b in gzip.decompress(pkgs.read_bytes()).decode().split("\n\n")
     ]
 
@@ -179,7 +198,12 @@ def repo(d, branch, level):
         need(rows, "missing " + name)
         best = rows[0]
         for x in rows[1:]:
-            if subprocess.call(["dpkg", "--compare-versions", x["Version"], "gt", best["Version"]]) == 0:
+            if (
+                subprocess.call(
+                    ["dpkg", "--compare-versions", x["Version"], "gt", best["Version"]]
+                )
+                == 0
+            ):
                 best = x
         return best
 
@@ -200,8 +224,13 @@ def repo(d, branch, level):
 
 
 def entry(k):
-    m = re.search(r"'(gnulinux-" + re.escape(k) + r"-advanced-([a-zA-Z0-9-]+))'", read(CFG))
-    need(m and "'gnulinux-advanced-" + m[2] + "'" in read(CFG), "GRUB submenu unavailable for " + k)
+    m = re.search(
+        r"'(gnulinux-" + re.escape(k) + r"-advanced-([a-zA-Z0-9-]+))'", read(CFG)
+    )
+    need(
+        m and "'gnulinux-advanced-" + m[2] + "'" in read(CFG),
+        "GRUB submenu unavailable for " + k,
+    )
     return "gnulinux-advanced-" + m[2] + ">" + m[1]
 
 
@@ -229,8 +258,14 @@ def stage():
         not STATE.exists() and not GRUB.exists() and not GRUB.is_symlink(),
         "previous stage found, use status/arm/fallback",
     )
-    need(platform.machine() == "x86_64" and cmd("dpkg", "--print-architecture") == "amd64", "amd64 only")
-    osinfo = dict(l.split("=", 1) for l in read("/etc/os-release").splitlines() if "=" in l)
+    need(
+        platform.machine() == "x86_64"
+        and cmd("dpkg", "--print-architecture") == "amd64",
+        "amd64 only",
+    )
+    osinfo = dict(
+        l.split("=", 1) for l in read("/etc/os-release").splitlines() if "=" in l
+    )
     need(osinfo["ID"].strip('"') == "debian", "tested on Debian only")
     need(
         not P("/sys/firmware/efi").exists()
@@ -242,7 +277,8 @@ def stage():
         "DKMS or broken packages",
     )
     need(
-        cmd("grub-editenv", "list") in ("", "next_entry=") and 'set default="0"' in read(CFG),
+        cmd("grub-editenv", "list") in ("", "next_entry=")
+        and 'set default="0"' in read(CFG),
         "custom or pending GRUB selection",
     )
     for exe in (
@@ -259,7 +295,8 @@ def stage():
     ):
         need(shutil.which(exe), "missing tool " + exe)
     need(
-        shutil.disk_usage("/boot").free > 350 * 1024**2 and shutil.disk_usage("/").free > 2 * 1024**3,
+        shutil.disk_usage("/boot").free > 350 * 1024**2
+        and shutil.disk_usage("/").free > 2 * 1024**3,
         "low disk",
     )
     old = platform.release()
@@ -294,32 +331,57 @@ def stage():
         pick(old)
         entry(k)
         conf = read("/boot/config-" + k)
-        for opt in ["TCP_CONG_BBR", "NET_SCH_FQ", "VIRTIO_NET", "VIRTIO_BLK", "EXT4_FS", "VIRTIO_PCI"]:
-            need(re.search("^CONFIG_" + opt + "=[ym]$", conf, re.MULTILINE), "missing " + opt)
+        for opt in [
+            "TCP_CONG_BBR",
+            "NET_SCH_FQ",
+            "VIRTIO_NET",
+            "VIRTIO_BLK",
+            "EXT4_FS",
+            "VIRTIO_PCI",
+        ]:
+            need(
+                re.search("^CONFIG_" + opt + "=[ym]$", conf, re.MULTILINE),
+                "missing " + opt,
+            )
         init = cmd("lsinitramfs", "/boot/initrd.img-" + k)
         for opt, mod in [
             ("VIRTIO_BLK", "virtio_blk"),
             ("VIRTIO_PCI", "virtio_pci"),
             ("EXT4_FS", "ext4"),
         ]:
-            need("CONFIG_" + opt + "=y" in conf or "/" + mod + ".ko" in init, "missing initrd " + mod)
+            need(
+                "CONFIG_" + opt + "=y" in conf or "/" + mod + ".ko" in init,
+                "missing initrd " + mod,
+            )
         info.update(phase="staged")
         save(STATE, info)
-        print("Old kernel still default. Next: arm, reboot, verify SSH and services, commit.")
+        print(
+            "Old kernel still default. Next: arm, reboot, verify SSH and services, commit."
+        )
 
 
 def kernel(action):
     st = load(STATE)
     old, k = st["old"], st["new"]
     if action == "arm":
-        need(platform.release() == old and st["phase"] in ("staged", "armed", "fallback"), "not ready")
+        need(
+            platform.release() == old
+            and st["phase"] in ("staged", "armed", "fallback"),
+            "not ready",
+        )
         pick(old)
         cmd("grub-reboot", entry(k))
-        need("next_entry=" + entry(k) in cmd("grub-editenv", "list"), "GRUB one-time failed")
+        need(
+            "next_entry=" + entry(k) in cmd("grub-editenv", "list"),
+            "GRUB one-time failed",
+        )
         st["phase"] = "armed"
         print("One boot only. Reboot separately.")
     elif action == "commit":
-        need(not (ROOT / "trial.json").exists(), "finish or cancel the memory trial before committing")
+        need(
+            not (ROOT / "trial.json").exists(),
+            "finish or cancel the memory trial before committing",
+        )
         need(
             platform.release() == k
             and st["phase"] == "armed"
@@ -327,7 +389,10 @@ def kernel(action):
             "not on trial kernel",
         )
         verify()
-        need(cmd("systemctl", "is-enabled", SERVICE.name) == "enabled", "FQ service disabled")
+        need(
+            cmd("systemctl", "is-enabled", SERVICE.name) == "enabled",
+            "FQ service disabled",
+        )
         for path, digest in load(ACTIVE)["files"].items():
             need(sha(path) == digest, "changed before commit: " + path)
         entry(old)
@@ -353,13 +418,16 @@ def iface(peer):
 def queues(dev):
     out = {}
     for l in cmd("tc", "qdisc", "show", "dev", dev).splitlines():
+        if l.startswith("qdisc clsact "):
+            continue
         m = re.match(r"qdisc (\w+) (\w+:) (root|parent :[0-9a-f]+)(?: |$)", l)
         need(m, "custom qdisc, leaving intact: " + l)
         kind, handle, parent = m.groups()
         if kind == "mq" and parent == "root":
             continue
         need(
-            kind in ("fq_codel", "fq", "pfifo_fast") and (kind == "fq" or handle == "0:"),
+            kind in ("fq_codel", "fq", "pfifo_fast")
+            and (kind == "fq" or handle == "0:"),
             "custom queue: " + l,
         )
         if kind == "fq_codel":
@@ -388,7 +456,9 @@ def calc(role, paths, slots, mem, avail, page, existing, limited):
     rx = tx = 0
     for p in paths:
         down, up, r = p["down"], p["up"], p["ms"]
-        need(0 < r <= 3000 and 0 < down <= 1e6 and 0 < up <= 1e6, "invalid capacity/RTT")
+        need(
+            0 < r <= 3000 and 0 < down <= 1e6 and 0 < up <= 1e6, "invalid capacity/RTT"
+        )
         recv, send = (down, up) if role == "relay" else (up, down)
         rx = max(rx, recv * r * 125)
         tx = max(tx, send * r * 125)
@@ -400,10 +470,19 @@ def calc(role, paths, slots, mem, avail, page, existing, limited):
         key = "net.ipv4.tcp_" + ("r" if direction == "rx" else "w") + "mem"
         lo, initial, mx = map(int, existing[key].split())
         candidate = min(cap, math.ceil(2 * bdp / page) * page)
-        details[direction] = {"bdp_bytes": round(bdp), "candidate": candidate, "current_max": mx}
+        details[direction] = {
+            "bdp_bytes": round(bdp),
+            "candidate": candidate,
+            "current_max": mx,
+        }
         if candidate > mx and limited in (direction, "both"):
             changes[key] = f"{lo} {initial} {candidate}"
-    return {"budget_bytes": budget, "per_buffer_cap": cap, "sizing": details, "changes": changes}
+    return {
+        "budget_bytes": budget,
+        "per_buffer_cap": cap,
+        "sizing": details,
+        "changes": changes,
+    }
 
 
 def measured(folder, role, peer):
@@ -429,8 +508,13 @@ def measured(folder, role, peer):
             row = start["connected"][0]
             if peer not in (row["local_host"], row["remote_host"]):
                 continue
-            local = row["remote_host"] if peer == row["local_host"] else row["local_host"]
-            if local not in cmd("ip", "-o", "-4", "addr", "show").replace("/", " ").split():
+            local = (
+                row["remote_host"] if peer == row["local_host"] else row["local_host"]
+            )
+            if (
+                local
+                not in cmd("ip", "-o", "-4", "addr", "show").replace("/", " ").split()
+            ):
                 continue
             sender = row["remote_host"] if q["reverse"] else row["local_host"]
             down = (sender == peer) == (role == "relay")
@@ -442,15 +526,33 @@ def measured(folder, role, peer):
                 data[down].setdefault(q["num_streams"], []).append(rate)
         except (ValueError, TypeError, KeyError, IndexError):
             continue
-    need(all(data.values()), "need both directions of recent uncapped TCP tests for " + peer)
+    need(
+        all(data.values()),
+        "need both directions of recent uncapped TCP tests for " + peer,
+    )
     return [max(statistics.median(v) for v in data[k].values()) for k in (True, False)]
 
 
-def makeplan(a):
-    need(a.peer and a.role and a.flows and a.flows > 0, "--role, --flows and --peer required")
+def makeplan(a, stored=()):
+    need(
+        a.peer and a.role and a.flows and a.flows > 0,
+        "--role, --flows and --peer required",
+    )
+    # Previously applied paths already contain their measured rates and RTT.
+    # Recheck only the local route, never contact an old peer during an add.
     paths = []
+    seen = set()
+    for item in stored:
+        peer = str(ipaddress.IPv4Address(item["ip"]))
+        need(
+            peer not in seen and item["dev"] == iface(peer), "旧线路重复或出口网卡变更"
+        )
+        seen.add(peer)
+        paths.append(dict(item))
     for addr, down, up in a.peer:
         peer = str(ipaddress.IPv4Address(addr))
+        need(peer not in seen, "重复的对端 IP")
+        seen.add(peer)
         if down == up == "auto":
             down, up = measured(a.samples, a.role, peer)
         s = cmd("ping", "-n", "-i", "0.3", "-W", "2", "-c", "6", peer)
@@ -469,13 +571,18 @@ def makeplan(a):
     need(all(re.fullmatch(r"[a-zA-Z0-9_.-]+", d) for d in devs), "unexpected interface")
     mem = {
         m[1]: int(m[2]) * 1024
-        for m in re.finditer(r"^(MemTotal|MemAvailable):\s+(\d+)", read("/proc/meminfo"), re.MULTILINE)
+        for m in re.finditer(
+            r"^(MemTotal|MemAvailable):\s+(\d+)", read("/proc/meminfo"), re.MULTILINE
+        )
     }
     total, avail = mem["MemTotal"], mem["MemAvailable"]
     cg = P("/sys/fs/cgroup")
     if (cg / "memory.max").exists() and read(cg / "memory.max").isdigit():
         limit = int(read(cg / "memory.max"))
-        total, avail = min(total, limit), min(avail, max(0, limit - int(read(cg / "memory.current"))))
+        total, avail = (
+            min(total, limit),
+            min(avail, max(0, limit - int(read(cg / "memory.current")))),
+        )
     old = {
         k: val(k)
         for k in (
@@ -491,7 +598,16 @@ def makeplan(a):
         for k in PRESERVE:
             old[k] = val(k)
             base[k] = saved[k]
-    plan = calc(a.role, paths, a.flows, total, avail, os.sysconf("SC_PAGE_SIZE"), base, a.limited)
+    plan = calc(
+        a.role,
+        paths,
+        a.flows,
+        total,
+        avail,
+        os.sysconf("SC_PAGE_SIZE"),
+        base,
+        a.limited,
+    )
     if a.limited in ("rx", "both"):
         need(val("net.ipv4.tcp_moderate_rcvbuf") == "1", "receive autotuning disabled")
     cfg = {"net.ipv4.tcp_congestion_control": "bbr", "net.core.default_qdisc": "fq"}
@@ -516,7 +632,10 @@ def makeplan(a):
 def live():
     plan = load(ACTIVE)
     for d in plan["queues"]:
-        need(all(iface(p["ip"]) == d for p in plan["paths"] if p["dev"] == d), "route changed")
+        need(
+            all(iface(p["ip"]) == d for p in plan["paths"] if p["dev"] == d),
+            "route changed",
+        )
         install_fq(d)
 
 
@@ -535,7 +654,13 @@ def verify():
         need(cmd("systemctl", "is-active", svc) == "active", svc + " inactive")
     if IW_STATE.exists():
         iw_status(load(IW_STATE))
-    print("verified", platform.release(), plan["role"], plan["config"], list(plan["queues"]))
+    print(
+        "verified",
+        platform.release(),
+        plan["role"],
+        plan["config"],
+        list(plan["queues"]),
+    )
 
 
 def pressures():
@@ -567,18 +692,26 @@ def memory(action):
         trial = load(pending)
         need(key not in p["config"], "already persisted; use undo")
         if state["boot"] == trial["boot"] and state["pages"] != trial["original"]:
-            need(state["pages"] == trial["target"], "TCP memory setting changed elsewhere")
+            need(
+                state["pages"] == trial["target"],
+                "TCP memory setting changed elsewhere",
+            )
             cmd("sysctl", "-w", key + "=" + trial["original"])
         pending.unlink()
         return
     if action == "save-memory":
         trial = load(pending)
-        need(state["boot"] == trial["boot"] and state["pages"] == trial["target"], "trial changed")
+        need(
+            state["boot"] == trial["boot"] and state["pages"] == trial["target"],
+            "trial changed",
+        )
         need(
             state["t"] - trial["t"] >= 10 and state["abort"] == trial["abort"],
             "short trial or TCP memory abort",
         )
-        need(sha(SYS) == p["files"][str(SYS)] and key not in p["config"], "config drift")
+        need(
+            sha(SYS) == p["files"][str(SYS)] and key not in p["config"], "config drift"
+        )
         verify()
         p["old"][key] = trial["original"]
         p["config"][key] = trial["target"]
@@ -604,11 +737,22 @@ def memory(action):
         "no joint pressure + out-of-order drops or abort observed",
     )
     page = os.sysconf("SC_PAGE_SIZE")
-    avail = int(re.search(r"^MemAvailable:\s+(\d+)", read("/proc/meminfo"), re.MULTILINE)[1]) * 1024
+    avail = (
+        int(
+            re.search(r"^MemAvailable:\s+(\d+)", read("/proc/meminfo"), re.MULTILINE)[1]
+        )
+        * 1024
+    )
     bdp = max(v["bdp_bytes"] for v in p["sizing"].values())
-    cap = min(p["memory"] // 5, min(avail, p["available"]) // 4, 3 * bdp * p["flows"]) // page
+    cap = (
+        min(p["memory"] // 5, min(avail, p["available"]) // 4, 3 * bdp * p["flows"])
+        // page
+    )
     low, mid, high = map(int, state["pages"].split())
-    need(cap > high and cap * 2 // 3 >= mid and cap // 2 >= low, "keep existing TCP limit")
+    need(
+        cap > high and cap * 2 // 3 >= mid and cap // 2 >= low,
+        "keep existing TCP limit",
+    )
     target = f"{cap // 2} {cap * 2 // 3} {cap}"
     trial = dict(state, original=state["pages"], target=target, begin=begin, page=page)
     print(json.dumps(trial, indent=2))
@@ -619,13 +763,21 @@ def memory(action):
 
 
 def undo():
+    need(
+        not (ROOT / "rate-trial.json").exists()
+        and (not (ROOT / "rates.json").exists() or not load(ROOT / "rates.json")),
+        "remove peer shaping via tcp2 first",
+    )
     if IW_STATE.exists():
         iw_cleanup(load(IW_STATE))
     if (ROOT / "trial.json").exists():
         memory("cancel-memory")
     p = load(ACTIVE)
     for path, digest in p["files"].items():
-        need(not P(path).exists() or sha(path) == digest, "file modified externally: " + path)
+        need(
+            not P(path).exists() or sha(path) == digest,
+            "file modified externally: " + path,
+        )
     if SERVICE.exists():
         cmd("systemctl", "disable", "--now", SERVICE.name, ok=False)
     for k in p["config"]:
@@ -639,7 +791,9 @@ def undo():
         P(path).unlink(missing_ok=True)
     cmd("systemctl", "daemon-reload")
     ACTIVE.rename(ROOT / ("undo-" + str(time.time_ns()) + ".json"))
-    print("Previous values and queue types restored; reboot for original kernel defaults.")
+    print(
+        "Previous values and queue types restored; reboot for original kernel defaults."
+    )
 
 
 def apply(plan):
@@ -653,9 +807,12 @@ def apply(plan):
         cmd("dpkg-query", "-W", "-f=$" + "{Version}", st["package"]) == st["version"],
         "kernel package drift",
     )
-    need("bbr" in val("net.ipv4.tcp_available_congestion_control").split(), "BBR missing")
+    need(
+        "bbr" in val("net.ipv4.tcp_available_congestion_control").split(), "BBR missing"
+    )
     files = {
-        SYS: "# relay-tune v1\n" + "".join(k + " = " + v + "\n" for k, v in plan["config"].items()),
+        SYS: "# relay-tune v1\n"
+        + "".join(k + " = " + v + "\n" for k, v in plan["config"].items()),
         TOOL: P(__file__).read_text(),
         SERVICE: """[Unit]
 Description=Apply FQ to verified relay-tune interfaces
@@ -671,7 +828,9 @@ WantedBy=multi-user.target
     }
     for f in files:
         need(not f.exists() and not f.is_symlink(), "file exists " + str(f))
-    plan["files"] = {str(f): hashlib.sha256(v.encode()).hexdigest() for f, v in files.items()}
+    plan["files"] = {
+        str(f): hashlib.sha256(v.encode()).hexdigest() for f, v in files.items()
+    }
     plan["services"] = st.get(
         "services",
         [
@@ -733,7 +892,8 @@ def base_route(peer):
         r.get("dst") == "default"
         and r.get("gateway")
         and r.get("dev")
-        and set(r) <= {"dst", "gateway", "dev", "flags", "protocol", "prefsrc", "metric"}
+        and set(r)
+        <= {"dst", "gateway", "dev", "flags", "protocol", "prefsrc", "metric"}
         and r.get("flags", []) in ([], ["onlink"])
         and r.get("protocol", "static") in ["static", "boot"],
         "only simple static gateways supported",
@@ -754,15 +914,30 @@ def matches_iw(st):
     if len(routes) != 1:
         return False
     r = routes[0]
-    desc = cmd("ip", "-4", "route", "show", "table", "main", "exact", st["peer"] + "/32")
+    desc = cmd(
+        "ip", "-4", "route", "show", "table", "main", "exact", st["peer"] + "/32"
+    )
     return (
         r.get("protocol") == "static"
-        and (("congctl cubic" in desc) if st.get("cc") == "cubic" else ("congctl" not in desc))
+        and (
+            ("congctl cubic" in desc)
+            if st.get("cc") == "cubic"
+            else ("congctl" not in desc)
+        )
         and str(r.get("metric")) == IW_METRIC
         and [r.get(k) for k in ("gateway", "dev", "prefsrc")] == st["via"]
         and re.search(
             r"\binitcwnd\s+" + str(st["cwnd"]) + r"\b",
-            cmd("ip", "-4", "route", "show", "table", "main", "exact", st["peer"] + "/32"),
+            cmd(
+                "ip",
+                "-4",
+                "route",
+                "show",
+                "table",
+                "main",
+                "exact",
+                st["peer"] + "/32",
+            ),
         )
         is not None
     )
@@ -794,18 +969,25 @@ def iw_install(st):
     if matches_iw(st):
         return
     need(
-        not exact(peer) and getroute("route", "get", "fibmatch", peer) == [st["default"]],
+        not exact(peer)
+        and getroute("route", "get", "fibmatch", peer) == [st["default"]],
         "more specific route exists",
     )
     extra = []
     if st.get("cc") == "cubic":
         if "cubic" not in val("net.ipv4.tcp_available_congestion_control").split():
             cmd("modprobe", "tcp_cubic")
-        need("cubic" in val("net.ipv4.tcp_available_congestion_control").split(), "CUBIC unavailable")
+        need(
+            "cubic" in val("net.ipv4.tcp_available_congestion_control").split(),
+            "CUBIC unavailable",
+        )
         extra = ["congctl", "cubic"]
     cmd("ip", "-4", "route", "add", *iwargs(st), "initcwnd", str(st["cwnd"]), *extra)
     try:
-        need(matches_iw(st) and lookup(peer) == st["via"], "new route verification failed")
+        need(
+            matches_iw(st) and lookup(peer) == st["via"],
+            "new route verification failed",
+        )
         cmd("ping", "-n", "-c", "3", "-i", "0.3", "-W", "2", peer)
     except BaseException:
         cmd("ip", "-4", "route", "del", *iwargs(st))
@@ -821,7 +1003,9 @@ def iw_remove(st):
 
 def iw_status(st):
     need(
-        matches_iw(st) and lookup(st["peer"]) == st["via"] and base_route(st["peer"]) == st["default"],
+        matches_iw(st)
+        and lookup(st["peer"]) == st["via"]
+        and base_route(st["peer"]) == st["default"],
         "download route mismatch",
     )
     print(
@@ -862,12 +1046,20 @@ def download(action, a):
             plan["role"] == "landing" and peer in [p["ip"] for p in plan["paths"]],
             "only an existing relay peer on a landing",
         )
-        need(not exact(peer) and not (ROOT / "trial.json").exists(), "other changes present")
+        need(
+            not exact(peer) and not (ROOT / "trial.json").exists(),
+            "other changes present",
+        )
         route = base_route(peer)
         need(getroute("route", "get", "fibmatch", peer) == [route], "non-default path")
-        need(lookup(peer)[0] != peer and lookup(peer)[2] != peer, "peer cannot be gateway or self")
+        need(
+            lookup(peer)[0] != peer and lookup(peer)[2] != peer,
+            "peer cannot be gateway or self",
+        )
         p = next(p for p in plan["paths"] if p["ip"] == peer)
-        need(p["down"] >= 200 and p["ms"] >= 60, "not a measured long high-capacity path")
+        need(
+            p["down"] >= 200 and p["ms"] >= 60, "not a measured long high-capacity path"
+        )
         cmd("ping", "-n", "-c", "3", "-W", "2", peer)
         st = {
             "phase": "trial",
@@ -890,7 +1082,10 @@ def download(action, a):
                 IW_TOOL,
                 "expire-download",
             )
-            need(cmd("systemctl", "is-active", IW_GUARD + ".timer") == "active", "rollback timer failed")
+            need(
+                cmd("systemctl", "is-active", IW_GUARD + ".timer") == "active",
+                "rollback timer failed",
+            )
             iw_install(st)
             iw_status(st)
         except BaseException:
@@ -904,14 +1099,18 @@ def download(action, a):
         iw_status(st)
     elif action == "save-download":
         need(
-            st["phase"] == "trial" and cmd("systemctl", "is-active", IW_GUARD + ".timer") == "active",
+            st["phase"] == "trial"
+            and cmd("systemctl", "is-active", IW_GUARD + ".timer") == "active",
             "trial expired",
         )
         need(
             time.time() - st["start"] >= 30 and a.validated,
             "confirm directional test results with --validated",
         )
-        need(sha(IW_TOOL) == st["tool_hash"] and not IW_UNIT.exists(), "tool or service drift")
+        need(
+            sha(IW_TOOL) == st["tool_hash"] and not IW_UNIT.exists(),
+            "tool or service drift",
+        )
         verify()
         iw_status(st)
         unit = """[Unit]
@@ -937,7 +1136,9 @@ WantedBy=multi-user.target
         except BaseException:
             iw_cleanup(st)
             raise
-    elif action == "undo-download" or (action == "expire-download" and st["phase"] == "trial"):
+    elif action == "undo-download" or (
+        action == "expire-download" and st["phase"] == "trial"
+    ):
         iw_cleanup(st)
 
 
@@ -969,9 +1170,15 @@ def main():
         ],
     )
     ap.add_argument("--role", choices=["relay", "landing"])
-    ap.add_argument("--peer", nargs=3, action="append", metavar=("IP", "DOWN_MBPS", "UP_MBPS"))
-    ap.add_argument("--flows", type=int, help="peak simultaneously large transfers across all peers")
-    ap.add_argument("--samples", help="directory of iperf3 -J client files for --peer IP auto auto")
+    ap.add_argument(
+        "--peer", nargs=3, action="append", metavar=("IP", "DOWN_MBPS", "UP_MBPS")
+    )
+    ap.add_argument(
+        "--flows", type=int, help="peak simultaneously large transfers across all peers"
+    )
+    ap.add_argument(
+        "--samples", help="directory of iperf3 -J client files for --peer IP auto auto"
+    )
     ap.add_argument(
         "--limited",
         choices=["none", "rx", "tx", "both"],
@@ -992,12 +1199,17 @@ def main():
     ap.add_argument("--relay-ip", help="one configured JP relay IPv4 (landing only)")
     ap.add_argument("--cwnd", type=int, choices=[16, 24, 32], default=32)
     ap.add_argument(
-        "--validated", action="store_true", help="short transfers, long transfers and upload checked"
+        "--validated",
+        action="store_true",
+        help="short transfers, long transfers and upload checked",
     )
     a = ap.parse_args()
     if a.action == "status":
         print(
-            platform.release(), isa(), val("net.ipv4.tcp_congestion_control"), cmd("tc", "qdisc", "show")
+            platform.release(),
+            isa(),
+            val("net.ipv4.tcp_congestion_control"),
+            cmd("tc", "qdisc", "show"),
         )
         if IW_STATE.exists():
             print(read(IW_STATE))
@@ -1013,7 +1225,9 @@ def main():
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, exist_ok=True)
     need(
-        not ROOT.is_symlink() and ROOT.stat().st_uid == 0 and not ROOT.stat().st_mode & 0o022,
+        not ROOT.is_symlink()
+        and ROOT.stat().st_uid == 0
+        and not ROOT.stat().st_mode & 0o022,
         "unsafe state directory",
     )
     with open(ROOT / "lock", "a") as lock:
@@ -1033,10 +1247,17 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (IndexError, RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+    except (
+        IndexError,
+        RuntimeError,
+        OSError,
+        ValueError,
+        KeyError,
+        subprocess.SubprocessError,
+    ) as e:
         sys.exit("ERROR: " + str(e))
 PY_CORE
-printf '%s  %s\n' '36b25b3afbfb26c61e0ad2cd00f0021faeb91bda3d2f0c1743fd072063bbb3d4' "$tmp/core.py" | sha256sum -c --status || fail '文件校验失败，请以二进制模式重新上传'
+printf '%s  %s\n' '26a48d261e1a960dfbc4355ce715ee869bffeea4d5ec798258dbf61accf52672' "$tmp/core.py" | sha256sum -c --status || fail '文件校验失败，请以二进制模式重新上传'
 cat > "$tmp/duplex.py" <<'PY_DUPLEX'
 """Paired, bounded TCP goodput sampler. No remote command or file service."""
 
@@ -1080,8 +1301,8 @@ def parse_peers(raw, role):
         if str(ip) not in hosts:
             hosts.append(str(ip))
     check(
-        0 < len(hosts) <= (16 if role == "relay" else 1),
-        "每台落地填一个中转，中转最多填 16 个落地",
+        role in ("landing", "relay") and 0 < len(hosts) <= 16,
+        "中转和落地各最多填写 16 个对端",
     )
     return hosts
 
@@ -1159,31 +1380,1004 @@ def pair(sock, role, health, notify=print):
     return rates
 
 
-def measure(role, local, peer, health, notify=print, wait=900):
-    # One explicit peer, one short session. Both hosts must opt in.
+def receive_batch(local, peers, health, record, notify=print, wait=900):
+    # Only listed remote IPv4 addresses can participate, once each.
+    pending = set(peers)
+    check(1 <= len(pending) <= 16 and len(pending) == len(peers), "中转清单无效")
     with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        if role == "landing":
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind((local, PORT))
-            s.listen(2)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((local, PORT))
+        s.listen(2)
+        while pending:
             notify(
-                f"  等待中转 {peer} 连接本机 TCP {PORT}，最多 {wait // 60} 分钟。中转安装选 1，仅测速选 3。"
+                f"  等待中转 {', '.join(sorted(pending))} 连接 TCP {PORT}，本轮最多 {wait // 60} 分钟。请逐台启动中转，不要并发。"
             )
             end = CLOCK() + wait
             while CLOCK() < end:
                 s.settimeout(max(0.1, end - CLOCK()))
                 conn, addr = s.accept()
                 with conn:
-                    if addr[0] == peer:
-                        return pair(conn, role, health, notify)
-            raise TimeoutError("未等到中转")
-        notify(f"  正在连接落地 {peer}:{PORT}，请确保落地已选 2 或 3")
+                    peer = addr[0]
+                    if peer not in pending:
+                        continue
+                    notify(f"  正在测试 {peer}，还剩 {len(pending) - 1} 台。")
+                    rates = pair(conn, "landing", health, notify)
+                record(peer, rates)
+                pending.remove(peer)
+                break
+            else:
+                raise TimeoutError("未等到中转，已结束临时监听")
+
+
+def measure(role, local, peer, health, notify=print, wait=900):
+    if role == "landing":
+        rows = {}
+        receive_batch(local, [peer], health, rows.__setitem__, notify, wait)
+        return rows[peer]
+    check(role == "relay", "角色无效")
+    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+        notify(f"  正在连接落地 {peer}:{PORT}，请确保落地已选 2、3 或 11")
         s.bind((local, 0))
         s.settimeout(6)
         s.connect((peer, PORT))
         return pair(s, role, health, notify)
 PY_DUPLEX
-printf '%s  %s\n' '275d180e3ffefea90e5d9b6dc538b3613e6fc2fcca8602bfd60308e3c6c51e7d' "$tmp/duplex.py" | sha256sum -c --status || fail '文件校验失败，请以二进制模式重新上传'
+printf '%s  %s\n' '6fcdf444d664079d8211c3f3631378cb6316fff881b67fa7e178e733a902a787' "$tmp/duplex.py" | sha256sum -c --status || fail '文件校验失败，请以二进制模式重新上传'
+cat > "$tmp/shaper.py" <<'PY_SHAPER'
+"""v3 per-destination IPv4 TCP shaping. The physical root queue is never replaced."""
+
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import secrets
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core as c
+
+ROOT = c.ROOT
+DB = ROOT / "rates.json"
+TEMP = ROOT / "rate-trial.json"
+UNIT = Path("/etc/systemd/system/relay-peer-rates.service")
+SERVICE = """[Unit]
+Description=Restore confirmed TCP rates for individual relay destinations
+Wants=network-online.target
+After=network-online.target relay-tune-fq.service
+Requires=relay-tune-fq.service
+ConditionPathExists=/var/lib/relay-tune/rates.json
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB -X utf8 /usr/local/lib/relay-tcp-menu/shaper.py restore
+[Install]
+WantedBy=multi-user.target
+"""
+need = c.need
+
+
+def run(*args, **kw):
+    return c.cmd(*args, timeout=10, **kw)
+
+
+def records():
+    return c.load(DB) if DB.exists() else {}
+
+
+def trial():
+    return c.load(TEMP) if TEMP.exists() else {}
+
+
+@contextmanager
+def mutex():
+    with (ROOT / "rates.lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def name(peer):
+    return "rt3" + ipaddress.IPv4Address(peer).packed.hex()
+
+
+def meta(peer, dev, rate, pref):
+    need(re.fullmatch("[a-zA-Z0-9_.-]{1,15}", dev) and dev != "lo", "接口无效")
+    need(
+        type(rate) == int
+        and (rate == 0 or 5 <= rate <= 40000)
+        and 43100 <= pref < 43116,
+        "无效整形参数",
+    )
+    return {
+        "peer": str(ipaddress.IPv4Address(peer)),
+        "dev": dev,
+        "rate": rate,
+        "pref": pref,
+    }
+
+
+def js(*args):
+    return json.loads(run(*args) or "[]")
+
+
+def link(entry):
+    n = name(entry["peer"])
+    if not Path("/sys/class/net", n).exists():
+        return False
+    j = js("ip", "-d", "-j", "link", "show", "dev", n)[0]
+    need(
+        j.get("linkinfo", {}).get("info_kind") == "ifb"
+        and j.get("ifalias") == "relay-v3:" + entry["peer"],
+        "同名接口不属于本工具，停止",
+    )
+    return True
+
+
+def cls(dev):
+    q = js("tc", "-j", "qdisc", "show", "dev", dev)
+    need(not any(t["kind"] == "ingress" for t in q), "已有 ingress 队列，不接管")
+    return any(t["kind"] == "clsact" for t in q)
+
+
+def filters(dev):
+    return js("tc", "-j", "filter", "show", "dev", dev, "egress")
+
+
+def match(f, e):
+    o = f.get("options", {})
+    k = o.get("keys", {})
+    act = o.get("actions", [])
+    return (
+        f.get("kind") == "flower"
+        and f.get("protocol") == "ip"
+        and f.get("pref") == e["pref"]
+        and f.get("chain", 0) == 0
+        and o.get("handle") == 1
+        and k.get("ip_proto") == "tcp"
+        and k.get("dst_ip") in (e["peer"], e["peer"] + "/32")
+        and set(k) <= {"eth_type", "ip_proto", "dst_ip"}
+        and len(act) == 1
+        and act[0].get("kind") == "mirred"
+        and act[0].get("direction") == "egress"
+        and act[0].get("mirred_action") == "redirect"
+        and act[0].get("to_dev") == name(e["peer"])
+    )
+
+
+def matched(e):
+    dev = e["dev"]
+    if not cls(dev):
+        return False
+    items = [i for i in filters(dev) if i.get("pref") == e["pref"]]
+    if not items:
+        return False
+    need(
+        sum(match(i, e) for i in items) == 1
+        and all("options" not in i or match(i, e) for i in items),
+        "过滤器已变更，拒绝覆盖",
+    )
+    return True
+
+
+def owner(dev):
+    tag = ROOT / ("clsact-" + dev + ".json")
+    identity = {
+        "boot": c.read("/proc/sys/kernel/random/boot_id"),
+        "id": c.read("/sys/class/net/" + dev + "/ifindex"),
+    }
+    return tag, identity
+
+
+def inspect(dev, db):
+    need(set(c.queues(dev).values()) == {"fq"}, "需要已验证的 FQ 出口")
+    if cls(dev):
+        tag, identity = owner(dev)
+        need(tag.exists() and c.load(tag) == identity, "检测到外部 clsact，拒绝接管")
+        known = [e for e in db.values() if e["dev"] == dev]
+        for f in filters(dev):
+            need(
+                any(
+                    match(f, e)
+                    or (
+                        "options" not in f
+                        and f.get("pref") == e["pref"]
+                        and f.get("kind") == "flower"
+                    )
+                    for e in known
+                ),
+                "存在外部出口过滤器",
+            )
+        need(
+            not js("tc", "-j", "filter", "show", "dev", dev, "ingress"),
+            "存在外部入口过滤器",
+        )
+
+
+def rate_cmd(e, mode):
+    n = name(e["peer"])
+    r = e["rate"]
+    burst = max(65536, r * 500)
+    run(
+        "tc",
+        "class",
+        mode,
+        "dev",
+        n,
+        "parent",
+        "1:",
+        "classid",
+        "1:10",
+        "htb",
+        "rate",
+        f"{r}mbit",
+        "ceil",
+        f"{r}mbit",
+        "burst",
+        burst,
+        "cburst",
+        burst,
+        "quantum",
+        "1514",
+    )
+
+
+def verify(e):
+    need(
+        c.iface(e["peer"]) == e["dev"] and link(e) and matched(e),
+        "对端路由或整形规则缺失",
+    )
+    n = name(e["peer"])
+    s = run("tc", "class", "show", "dev", n)
+    m = re.search(r"\brate ([\d.]+)([KMGT]?)bit", s, re.IGNORECASE)
+    need(
+        m
+        and abs(
+            float(m[1]) * 1000 ** (" KMGT".index(m[2].upper() or " ") - 2) - e["rate"]
+        )
+        < max(0.1, e["rate"] * 0.001),
+        "HTB 速率校验失败",
+    )
+    need(
+        any(
+            q["kind"] == "fq" and q.get("parent") == "1:10"
+            for q in js("tc", "-j", "qdisc", "show", "dev", n)
+        ),
+        "专用 FQ 缺失",
+    )
+
+
+def detach(e):
+    dev = e["dev"]
+    if matched(e):
+        run(
+            "tc",
+            "filter",
+            "del",
+            "dev",
+            dev,
+            "egress",
+            "protocol",
+            "ip",
+            "pref",
+            e["pref"],
+            "handle",
+            "1",
+            "flower",
+        )
+    if link(e):
+        run("ip", "link", "del", "dev", name(e["peer"]))
+    tag, identity = owner(dev)
+    if tag.exists() and c.load(tag) == identity:
+        if cls(dev):
+            if filters(dev) or js("tc", "-j", "filter", "show", "dev", dev, "ingress"):
+                return
+            run("tc", "qdisc", "del", "dev", dev, "clsact")
+        tag.unlink(missing_ok=True)
+
+
+def install(e):
+    dev = e["dev"]
+    n = name(e["peer"])
+    if not e["rate"]:
+        detach(e)
+        return
+    need(c.iface(e["peer"]) == dev, "出口网卡改变")
+    if link(e) and matched(e):
+        rate_cmd(e, "change")
+        verify(e)
+        return
+    need(not matched(e), "过滤器残留")
+    if link(e):
+        detach(e)
+    if not Path("/sys/module/ifb").exists():
+        run("modprobe", "ifb", "numifbs=0", ok=False)
+    try:
+        run("ip", "link", "add", "dev", n, "type", "ifb")
+        run("ip", "link", "set", "dev", n, "alias", "relay-v3:" + e["peer"])
+        run("ip", "link", "set", "dev", n, "txqueuelen", "1000", "up")
+        run(
+            "tc",
+            "qdisc",
+            "add",
+            "dev",
+            n,
+            "root",
+            "handle",
+            "1:",
+            "htb",
+            "default",
+            "10",
+        )
+        rate_cmd(e, "add")
+        run("tc", "qdisc", "add", "dev", n, "parent", "1:10", "handle", "10:", "fq")
+        if not cls(dev):
+            tag, identity = owner(dev)
+            run("tc", "qdisc", "add", "dev", dev, "clsact")
+            c.save(tag, identity)
+        tag, identity = owner(dev)
+        need(tag.exists() and c.load(tag) == identity, "外部 clsact")
+        run(
+            "tc",
+            "filter",
+            "add",
+            "dev",
+            dev,
+            "egress",
+            "protocol",
+            "ip",
+            "pref",
+            e["pref"],
+            "handle",
+            "1",
+            "flower",
+            "skip_hw",
+            "dst_ip",
+            e["peer"] + "/32",
+            "ip_proto",
+            "tcp",
+            "action",
+            "mirred",
+            "egress",
+            "redirect",
+            "dev",
+            n,
+        )
+        verify(e)
+    except BaseException:
+        detach(e)
+        raise
+
+
+def bytes_sent(e):
+    return int(c.read("/sys/class/net/" + name(e["peer"]) + "/statistics/tx_bytes"))
+
+
+def unit_setup():
+    need(
+        not UNIT.is_symlink() and (not UNIT.exists() or UNIT.read_text() == SERVICE),
+        "外部服务同名",
+    )
+    if not UNIT.exists():
+        c.put(UNIT, SERVICE, 0o644)
+        run("systemctl", "daemon-reload")
+    run("systemctl", "enable", UNIT.name)
+
+
+def prepare(peer):
+    need(not TEMP.exists(), "有未恢复的试验，选 14 恢复")
+    p = c.load(c.ACTIVE)
+    need(p["role"] == "landing", "只能在落地整形")
+    dev = next((r["dev"] for r in p["paths"] if r["ip"] == peer), None)
+    need(dev and c.iface(peer) == dev, "未登记的地址或路由变更")
+    db = records()
+    inspect(dev, db)
+    if peer in db:
+        verify(db[peer])
+        return db[peer]
+    occupied = {e["pref"] for e in db.values()}
+    pref = next((x for x in range(43100, 43116) if x not in occupied), None)
+    need(pref, "整形槽位已满")
+    base = meta(peer, dev, 0, pref)
+    need(not link(base) and not matched(base), "有残留规则，需先核查")
+    return base
+
+
+def timer(token):
+    return "relay-v3-guard-" + token
+
+
+def arm(base):
+    with mutex():
+        need(prepare(base["peer"]) == base, "测试期间原配置发生变化")
+        token = secrets.token_hex(8)
+        t = timer(token)
+        run(
+            "systemd-run",
+            "--unit=" + t,
+            "--on-active=180s",
+            "--timer-property=AccuracySec=1s",
+            "/usr/bin/python3",
+            "-IB",
+            "-X",
+            "utf8",
+            Path(__file__).resolve(),
+            "expire",
+            token,
+        )
+        need(
+            run("systemctl", "is-active", t + ".timer") == "active", "未能启动回退保护"
+        )
+        c.save(TEMP, {"token": token, "base": base})
+        return token
+
+
+def change(token, rate):
+    with mutex():
+        st = trial()
+        need(
+            st.get("token") == token
+            and run("systemctl", "is-active", timer(token) + ".timer") == "active",
+            "试验保护已到期",
+        )
+        b = st["base"]
+        e = meta(b["peer"], b["dev"], rate, b["pref"])
+        install(e)
+        return e
+
+
+def persist(e):
+    db = records()
+    c.save(ROOT / "rates-before.json", db)
+    if e["rate"]:
+        unit_setup()
+        verify(e)
+        db[e["peer"]] = e
+    else:
+        db.pop(e["peer"], None)
+    c.save(DB, db)
+
+
+def finish(token, winner=None):
+    with mutex():
+        st = trial()
+        if not st or st["token"] != token:
+            need(winner is None, "已自动撤回，不可提交")
+            return
+        b = st["base"]
+        if winner is not None:
+            need(
+                winner["peer"] == b["peer"]
+                and run("systemctl", "is-active", timer(token) + ".timer") == "active",
+                "试验过期",
+            )
+            persist(winner)
+        else:
+            # DB only changes on acceptance. A dead client must restore committed state.
+            saved = records().get(b["peer"], dict(b, rate=0))
+            try:
+                install(saved)
+            except BaseException:
+                # Never leave an unverified experimental rate acting on live traffic.
+                detach(b)
+                raise
+        TEMP.unlink()
+        run("systemctl", "stop", timer(token) + ".timer", ok=False)
+
+
+def remove(peer):
+    with mutex():
+        need(not TEMP.exists(), "请先恢复未完成试验")
+        db = records()
+        e = db[peer]
+        detach(e)
+        try:
+            persist(dict(e, rate=0))
+        except BaseException:
+            install(e)
+            raise
+
+
+def restore():
+    with mutex():
+        db = records()
+        if TEMP.exists():
+            e = trial()["base"]
+            if e["peer"] not in db and (link(e) or matched(e)):
+                detach(e)
+            elif e["peer"] in db:
+                install(db[e["peer"]])
+            TEMP.unlink()
+        if not db:
+            return
+        p = c.load(c.ACTIVE)
+        need(p["role"] == "landing", "角色已变")
+        failures = []
+        for ip, e in db.items():
+            try:
+                need(
+                    any(r["ip"] == ip and r["dev"] == e["dev"] for r in p["paths"]),
+                    "目标已移除",
+                )
+                inspect(e["dev"], db)
+                install(e)
+            except (RuntimeError, OSError, ValueError) as exc:
+                failures.append(ip + " " + str(exc))
+        need(not failures, "恢复失败：" + " / ".join(failures))
+
+
+def cleanup():
+    if TEMP.exists():
+        finish(trial()["token"])
+    for peer in list(records()):
+        remove(peer)
+    if UNIT.exists() and UNIT.read_text() == SERVICE:
+        run("systemctl", "disable", UNIT.name)
+        UNIT.unlink()
+        run("systemctl", "daemon-reload")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if sys.argv[1:] == ["restore"]:
+        restore()
+    elif len(sys.argv) == 3 and sys.argv[1] == "expire":
+        finish(sys.argv[2])
+    else:
+        raise SystemExit(2)
+PY_SHAPER
+printf '%s  %s\n' 'a822ae1ecc067a6d35c7c5369e96c6ba349759cd68c7301dbbecab844da72796' "$tmp/shaper.py" | sha256sum -c --status || fail '文件校验失败，请以二进制模式重新上传'
+cat > "$tmp/compare.py" <<'PY_COMPARE'
+"""Bounded TCP experiments for a pair. All tc decisions are local to the landing."""
+
+import json
+import re
+import secrets
+import socket
+import struct
+import time
+
+import core as c
+import shaper as sh
+from duplex import PORT, exact
+
+need = c.need
+now = time.perf_counter
+MIB = 1024**2
+SIZE = 65536
+CAPS = (256, 512, 1024, 2048, 4096)
+STEPS = (
+    "A下载",
+    "A上传",
+    "B下载",
+    "C下载",
+    "A复测下载",
+    "A复测上传",
+    "确认下载",
+    "确认上传",
+)
+UP = {1, 5, 7}
+REPORT = c.ROOT / "comparisons"
+
+
+def send(s, **msg):
+    packet = json.dumps(msg, allow_nan=False, separators=(",", ":")).encode()
+    need(len(packet) <= 8192, "控制消息过长")
+    s.sendall(struct.pack("!H", len(packet)) + packet)
+
+
+def read(s):
+    n = struct.unpack("!H", exact(s, 2, now() + 30))[0]
+    need(0 < n <= 8192, "控制帧错误")
+    obj = json.loads(exact(s, n, now() + 10))
+    need(type(obj) == dict, "控制消息无效")
+    return obj
+
+
+def port(local, listen=False):
+    s = socket.socket()
+    try:
+        s.settimeout(30)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((local, PORT if listen else 0))
+        if listen:
+            s.listen(4)
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
+def connect(local, peer):
+    s = port(local)
+    try:
+        s.settimeout(6)
+        s.connect((peer, PORT))
+        s.settimeout(35)
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
+def accept(server, peer, wait):
+    deadline = now() + wait
+    while now() < deadline:
+        server.settimeout(max(0.1, deadline - now()))
+        s, addr = server.accept()
+        if addr[0] == peer:
+            s.settimeout(35)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return s
+        s.close()
+    raise TimeoutError("配对超时")
+
+
+def tcp_info(s):
+    buf = s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 232)
+    need(len(buf) >= 160, "TCP_INFO 缺少统计字段")
+    return tuple(struct.unpack_from("=I", buf, i)[0] for i in (100, 156, 68))
+
+
+def quota(cap, i):
+    # Five download tests receive two shares each. Three upload tests get one share.
+    return cap * MIB // (13 * SIZE) * (1 if i in UP else 2)
+
+
+def transfer(s, writer, nmax):
+    s.settimeout(10)
+    if writer:
+        frame = b"D" + secrets.token_bytes(SIZE)
+        retr0, segs0, _ = tcp_info(s)
+        start = now()
+        n = 0
+        while n < nmax and now() - start < 4:
+            s.sendall(frame)
+            n += 1
+        s.sendall(b"E")
+        ack = read(s)
+        elapsed = now() - start
+        retr, segs, rtt = tcp_info(s)
+        need(ack["n"] == n and n >= 4, "收发字节数不匹配")
+        # Avoid accepting a fabricated wire rate above the local send window.
+        duration = float(ack["sec"])
+        steady = float(ack["tail"])
+        need(
+            0 < duration <= elapsed + 0.2
+            and elapsed - duration < max(0.8, 5 * rtt / 1e6)
+            and 0 < steady < 1e6,
+            "测速时钟异常",
+        )
+        sent = segs - segs0
+        lost = retr - retr0
+        need(sent > 0 and lost >= 0, "TCP_INFO 计数异常")
+        send(s, segs=sent, retr=lost, rtt=rtt)
+    else:
+        n = 0
+        times = []
+        deadline = now() + 16
+        while True:
+            flag = exact(s, 1, deadline)
+            if flag == b"E":
+                break
+            need(flag == b"D" and n < nmax, "对端超出本轮流量预算")
+            if not n:
+                start = now()
+            exact(s, SIZE, deadline)
+            n += 1
+            times.append(now())
+        need(n >= 4, "传输不完整")
+        duration = times[-1] - start
+        warm = n // 4
+        steady = (n - warm) * SIZE / max(0.000001, times[-1] - times[warm - 1]) / 125000
+        send(s, n=n, sec=duration, tail=steady)
+        ack = read(s)
+        sent, lost, rtt = [ack[k] for k in ("segs", "retr", "rtt")]
+        need(
+            all(type(x) == int and 0 <= x <= 2**32 for x in (sent, lost, rtt))
+            and sent > 0,
+            "对端统计异常",
+        )
+    return {
+        "size": n * SIZE,
+        "sec": round(duration, 4),
+        "mbps": round(n * SIZE / duration / 125000, 3),
+        "tail": round(steady, 3),
+        "retr": lost,
+        "segs": sent,
+        "pct": round(100 * lost / sent, 5),
+        "rtt": round(rtt / 1000, 3),
+    }
+
+
+def describe(r):
+    return f"{r['step']}  {r['mbps']:.1f} Mbps · 重传 {r['retr']}/{r['segs']} ({r['pct']:.3f}%) · RTT {r['rtt']:.1f} ms · {r['size'] / MIB:.1f} MiB"
+
+
+def valid(r):
+    return (
+        r["size"] >= MIB
+        and r["segs"] >= 300
+        and r["sec"] >= 0.30
+        and r["mbps"] >= 5
+        and r["rtt"] > 0
+    )
+
+
+def mean(a, b):
+    return {k: (a[k] + b[k]) / 2 for k in ("mbps", "pct", "rtt")}
+
+
+def decide(rows):
+    a, u, b, d, a2, u2, x, y = rows
+    chosen = b if b["limit"] == x["limit"] else d
+    before = mean(a, a2)
+    after = mean(chosen, x)
+    dup = mean(u, u2)
+
+    def stable(i, j):
+        return abs(i["mbps"] - j["mbps"]) <= 0.12 * max(i["mbps"], j["mbps"])
+
+    if not all(valid(r) for r in rows):
+        return False, "样本太短或统计不足"
+    if not stable(a, a2) or not stable(u, u2) or not stable(chosen, x):
+        return False, "重复采样波动超过 12%"
+    if after["mbps"] < before["mbps"] or x["mbps"] < a2["mbps"] * 0.97:
+        return False, "下载均值下降或确认轮回落超过 3%"
+    if y["mbps"] < dup["mbps"] * 0.97:
+        return False, "上传下降超过 3%"
+    for old, new in [(before, after), (dup, y), (a2, x)]:
+        if new["pct"] > max(old["pct"] * 1.15, old["pct"] + 0.05):
+            return False, "重传率升高"
+        if new["rtt"] > max(old["rtt"] * 1.25, old["rtt"] + 10):
+            return False, "负载 RTT 升高"
+    if after["mbps"] >= before["mbps"] * 1.03:
+        return True, "下载均值提高至少 3%"
+    if before["pct"] >= 0.1 and after["pct"] <= before["pct"] * 0.70:
+        return True, "下载未下降且重传率相对降低至少 30%"
+    return False, "未观察到足够收益"
+
+
+def candidates(a, old):
+    # HTB counts headers. Test a narrow range, never scan the whole interface.
+    basis = min(a["tail"], a["mbps"] * 1.4)
+    if old:
+        return [
+            0,
+            min(40000, max(5, round(old * (0.97 if a["pct"] >= 0.10 else 1.08)))),
+        ]
+    return [max(5, min(40000, round(basis * x))) for x in (1.04, 0.98)]
+
+
+def counters(dev):
+    return [
+        int(c.read(f"/sys/class/net/{dev}/statistics/{k}_bytes")) for k in ("rx", "tx")
+    ]
+
+
+def archive(report):
+    REPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    c.save(REPORT / (str(time.time_ns()) + "-" + report["peer"] + ".json"), report)
+
+
+def show(report):
+    print(f"\n{report['peer']} · {report['result']} · {report['reason']}")
+    print(
+        f"  已完成样本载荷 {sum(r['size'] for r in report['rows']) / MIB:.1f} MiB / {report['cap']} MiB；网卡收发增量（含业务）{sum(report['wire']) / MIB:.1f} MiB"
+    )
+    for line in report.get("summary", []):
+        print("  候选对照 ·", line)
+
+
+def summary(rows):
+    a, u, b, d, a2, u2, x, y = rows
+    chosen = b if b["limit"] == x["limit"] else d
+    lines = []
+    for label, old, new in [
+        ("下载", mean(a, a2), mean(chosen, x)),
+        ("上传", mean(u, u2), y),
+    ]:
+        lines.append(
+            f"{label}  {old['mbps']:.2f} → {new['mbps']:.2f} Mbps ({(new['mbps'] / old['mbps'] - 1) * 100:+.2f}%)，重传率 {old['pct']:.3f}% → {new['pct']:.3f}%"
+        )
+    return lines
+
+
+def experiment(local, peer, cap, health, server, control, report, base):
+    rows = report["rows"]
+    old = base["rate"]
+    token = None
+    current = base
+
+    def test(i):
+        health()
+        key = secrets.token_hex(16)
+        before = sh.bytes_sent(current) if current["rate"] else 0
+        send(control, i=i, key=key, limit=current["rate"])
+        with accept(server, peer, 10) as sock:
+            need(exact(sock, 16, now() + 5) == bytes.fromhex(key), "数据连接配对失败")
+            r = transfer(sock, i not in UP, quota(cap, i))
+        r.update(step=STEPS[i], limit=current["rate"])
+        rows.append(r)
+        print(describe(r), flush=True)
+        if current["rate"] and i not in UP:
+            need(
+                sh.bytes_sent(current) - before >= 0.85 * r["size"],
+                "整形未命中实际传输，取消",
+            )
+        health()
+        return r
+
+    try:
+        a = test(0)
+        u = test(1)
+        if not valid(a) or not valid(u):
+            return "保留原设置", "基线太短或样本不足，请提高预算后复测"
+        if not old and (a["pct"] < 0.10 or a["retr"] < 10):
+            return "保留原设置", "下载重传较少，提前停止节省流量"
+        if not old and a["mbps"] > 35000:
+            return "保留原设置", "超出自动候选速率范围"
+        proposals = candidates(a, old)
+        if old in proposals or len(set(proposals)) < 2:
+            return "保留原设置", "候选速率不足"
+        token = sh.arm(base)
+        tested = []
+
+        def switch(speed):
+            nonlocal current
+            current = sh.change(token, speed)
+            print("  当前对端整形", speed or "关闭", flush=True)
+            time.sleep(0.25)
+
+        for i in (2, 3):
+            speed = proposals[i - 2]
+            if i == 3 and not old and tested and tested[0]["pct"] < a["pct"] * 0.5:
+                # If the first rate fixed most retransmits, probe upward for useful throughput.
+                speed = min(40000, max(proposals[0] + 1, round(proposals[0] * 1.04)))
+            switch(speed)
+            r = test(i)
+            if (
+                valid(r)
+                and r["mbps"] >= a["mbps"] * 0.96
+                and r["pct"] <= a["pct"] * 1.15 + 0.05
+            ):
+                tested.append(r)
+            if r["mbps"] < 0.70 * a["mbps"] or r["rtt"] > max(
+                3 * a["rtt"], a["rtt"] + 100
+            ):
+                return "自动撤回", "候选明显劣化，提前停止"
+        if not tested:
+            return "自动撤回", "两档均不适合"
+        best = max(tested, key=lambda r: r["mbps"] * (1 - min(0.08, r["pct"] / 20)))
+        switch(old)
+        test(4)
+        test(5)
+        switch(best["limit"])
+        test(6)
+        test(7)
+        report["summary"] = summary(rows)
+        passed, why = decide(rows)
+        if passed:
+            health()
+            # Both consoles must have completed the trial before local commit.
+            send(control, check=True)
+            need(read(control).get("ready") is True, "中转未确认测试完成")
+            sh.finish(token, current)
+            token = None
+            return (
+                "保留 " + str(current["rate"]) + " Mbps"
+                if current["rate"]
+                else "解除原整形"
+            ), why
+        return "自动撤回", why
+    finally:
+        if token:
+            sh.finish(token)
+
+
+def client(local, peer, cap, health, control, report):
+    seen = report["rows"]
+    confirmed = False
+    while True:
+        packet = read(control)
+        if "result" in packet:
+            need(
+                packet["result"] in ("保留原设置", "自动撤回", "解除原整形")
+                or re.fullmatch(r"保留 \d{1,5} Mbps", packet["result"]),
+                "无效结果",
+            )
+            if len(seen) == 8:
+                report["summary"] = summary(seen)
+            return packet["result"], str(packet["reason"]).encode(
+                "unicode_escape"
+            ).decode() if not str(packet["reason"]).isprintable() else str(
+                packet["reason"]
+            )[:128]
+        if packet.get("check"):
+            need(len(seen) == 8 and not confirmed, "轮数不符")
+            confirmed = True
+            health()
+            send(control, ready=True)
+            continue
+        i = packet["i"]
+        need(type(i) == int and i == len(seen) and i < len(STEPS), "试验轮数或顺序异常")
+        key = bytes.fromhex(packet["key"])
+        rate = packet["limit"]
+        need(
+            len(key) == 16 and type(rate) == int and 0 <= rate <= 40000, "对端报文错误"
+        )
+        health()
+        with connect(local, peer) as sock:
+            sock.sendall(key)
+            r = transfer(sock, i in UP, quota(cap, i))
+        r.update(step=STEPS[i], limit=rate)
+        seen.append(r)
+        print(describe(r), flush=True)
+        health()
+
+
+def run(role, local, peer, budget, dev, health):
+    landing = role == "landing"
+    need(budget in CAPS, "预算无效")
+    base = sh.prepare(peer) if landing else None
+    report = {
+        "peer": peer,
+        "role": role,
+        "cap": budget,
+        "time": time.time(),
+        "rows": [],
+        "result": "未完成",
+        "reason": "请核对落地状态",
+    }
+    start = counters(dev)
+    try:
+        if landing:
+            with port(local, True) as server:
+                print(f"等待 {peer} 在 15 分钟内选择 12，TCP {PORT}…", flush=True)
+                with accept(server, peer, 900) as ctl:
+                    hello = read(ctl)
+                    need(hello.get("v") == 3 and hello["cap"] in CAPS, "两端均需 v3")
+                    cap = min(budget, hello["cap"])
+                    send(ctl, v=3, cap=cap)
+                    start = counters(dev)
+                    report["cap"] = cap
+                    result, reason = experiment(
+                        local, peer, cap, health, server, ctl, report, base
+                    )
+                    report.update(result=result, reason=reason)
+                    send(ctl, result=result, reason=reason)
+        else:
+            with connect(local, peer) as ctl:
+                send(ctl, v=3, cap=budget)
+                cfg = read(ctl)
+                need(
+                    cfg.get("v") == 3 and cfg["cap"] in CAPS and cfg["cap"] <= budget,
+                    "预算不匹配",
+                )
+                report["cap"] = cfg["cap"]
+                result, reason = client(local, peer, cfg["cap"], health, ctl, report)
+                report.update(result=result, reason=reason)
+    except BaseException as err:
+        report["reason"] = (
+            "操作中断" if isinstance(err, KeyboardInterrupt) else str(err)[:240]
+        )
+        if landing:
+            report["reason"] += (
+                " · 待恢复，请选 14"
+                if sh.TEMP.exists()
+                else " · 以选项 14 实际规则为准"
+            )
+        raise
+    finally:
+        report["wire"] = [max(0, b - a) for a, b in zip(start, counters(dev))]
+        if len(report["rows"]) == 8 and "summary" not in report:
+            report["summary"] = summary(report["rows"])
+        archive(report)
+        show(report)
+    return report
+PY_COMPARE
+printf '%s  %s\n' '8b8c60eeb90ff06306a6cfb24c222c20f54dbdc1f9c2d1498b92399c7d74f085' "$tmp/compare.py" | sha256sum -c --status || fail '文件校验失败，请以二进制模式重新上传'
 cat > "$tmp/menu.py" <<'PY_MENU'
 """中文控制台。请通过 tcp.sh 安装。"""
 
@@ -1205,8 +2399,10 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
+import compare
 import core as c
-from duplex import measure, parse_peers
+import shaper as sh
+from duplex import measure, parse_peers, receive_batch
 
 R = c.ROOT
 PENDING = R / "menu-pending.json"
@@ -1291,9 +2487,7 @@ def local_ip(peer):
     return local
 
 
-def run_pair(role, peer):
-    local = local_ip(peer)
-    print(f"\n  {local} ⇄ {peer}   下载为落地发往中转")
+def monitor():
     before = c.pressures()
 
     def health():
@@ -1302,38 +2496,63 @@ def run_pair(role, peer):
         avail = int(re.search(r"MemAvailable:\s+(\d+)", c.read("/proc/meminfo"))[1])
         need(avail > 64 * 1024, "可用内存低，已停止")
 
-    rates = measure(role, local, peer, health)
+    return health
+
+
+def run_pair(role, peer):
+    local = local_ip(peer)
+    print(f"\n  {local} ⇄ {peer}   下载为落地发往中转")
+    rates = measure(role, local, peer, monitor())
     return {"ip": peer, "down": rates[0], "up": rates[1], "time": time.time()}
 
 
 def sample(role, peers, previous=None):
-    rows = []
-    for peer in peers:
-        cached = next(
-            (
-                r
-                for r in previous or []
-                if r["ip"] == peer and 0 <= time.time() - r["time"] < 3600
-            ),
-            None,
+    records = {
+        r["ip"]: r
+        for r in previous or []
+        if r["ip"] in peers and 0 <= time.time() - r["time"] < 3600
+    }
+    todo = [x for x in peers if x not in records]
+    if records:
+        print("  复用中断批次已完成的样本", *records)
+
+    def keep(row):
+        records[row["ip"]] = row
+        c.save(
+            LAST,
+            {
+                "role": role,
+                "peers": peers,
+                "rows": [records[ip] for ip in peers if ip in records],
+            },
         )
-        if cached:
-            print("  继续使用上次已完成的样本", peer)
-        rows.append(cached or run_pair(role, peer))
-        c.save(LAST, {"role": role, "peers": peers, "rows": rows})
-    return rows
+
+    if role == "landing" and len(todo) > 1:
+        addresses = {local_ip(ip) for ip in todo}
+        need(
+            len(addresses) == 1,
+            "多个中转须使用本机同一 IPv4，或先配置一个再用 11 逐台追加",
+        )
+
+        def record(ip, rates):
+            keep({"ip": ip, "down": rates[0], "up": rates[1], "time": time.time()})
+
+        receive_batch(addresses.pop(), todo, monitor(), record)
+    else:
+        for peer in todo:
+            keep(run_pair(role, peer))
+    return [records[ip] for ip in peers]
 
 
 def slots(role, n):
     # Conservative budget for proxy TCP legs; not a count of users.
-    return max(
-        4, min(64, max(2 * (os.cpu_count() or 1), 4 * n if role == "relay" else 4))
-    )
+    return max(4, min(64, max(2 * (os.cpu_count() or 1), 4 * n)))
 
 
-def plan(job):
+def plan(job, previous=None):
     role = job["role"]
     rows = job["rows"]
+    stored = previous["paths"] if previous else []
     need(
         rows and all(0 <= time.time() - r["time"] < 86400 for r in rows),
         "样本超过 24 小时，请重新配对测速",
@@ -1341,15 +2560,19 @@ def plan(job):
     a = argparse.Namespace(
         role=role,
         peer=[(p["ip"], p["down"], p["up"]) for p in rows],
-        flows=slots(role, len(rows)),
+        flows=max(
+            slots(role, len(rows) + len(stored)), previous["flows"] if previous else 0
+        ),
         limited="both",
         retain=c.STATE.exists() and not c.ACTIVE.exists(),
     )
-    p = c.makeplan(a)
+    p = c.makeplan(a, stored)
+    for path, row in zip(p["paths"][len(stored) :], rows):
+        path["sample_time"] = row["time"]
     print(
         f"  {NAMES[role]} · {p['cpus']} vCPU · {p['memory'] // 1048576} MiB · 按 {p['flows']} 条大流估算"
     )
-    for r in p["paths"]:
+    for r in p["paths"][len(stored) :]:
         print(
             f"  {r['ip']}   下载 {r['down']} / 上传 {r['up']} Mbps   RTT {r['ms']:.1f} ms"
         )
@@ -1361,9 +2584,11 @@ def plan(job):
     return p
 
 
-def refresh(p):
+def refresh(p, previous=None):
     # Never undo an active installation just to apply fresh samples.
     a = active()
+    if previous is not None:
+        need(a == previous and p["paths"][:-1] == a["paths"], "旧清单已变，停止更新")
     need(
         a["role"] == p["role"] and set(a["queues"]) == set(p["queues"]),
         "角色或网卡已变，不能覆盖已有部署",
@@ -1376,6 +2601,10 @@ def refresh(p):
     need(
         not set(p["changes"]) - {"net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem"},
         "出现意外配置",
+    )
+    need(
+        set(sh.records()).issubset({r["ip"] for r in p["paths"]}),
+        "请先用 14 解除即将移除的对端整形",
     )
     new = copy.deepcopy(a)
     for key in (
@@ -1395,21 +2624,90 @@ def refresh(p):
         f"{k} = {v}\n" for k, v in new["config"].items()
     )
     old = c.SYS.read_bytes()
-    new["files"][str(c.SYS)] = hashlib.sha256(text.encode()).hexdigest()
+    if p["changes"]:
+        new["files"][str(c.SYS)] = hashlib.sha256(text.encode()).hexdigest()
+    else:
+        print("  当前缓冲上限已足够或受内存预算约束，仅更新线路记录和预算。")
     c.save(R / "menu-before-refresh.json", a)
     try:
         for k, v in p["changes"].items():
             cmd("sysctl", "-q", "-w", k + "=" + v)
-        c.put(c.SYS, text, 0o644)
+        if p["changes"]:
+            c.put(c.SYS, text, 0o644)
         c.save(c.ACTIVE, new)
         c.verify()
     except BaseException:
-        c.put(c.SYS, old, 0o644)
+        if p["changes"]:
+            c.put(c.SYS, old, 0o644)
         c.save(c.ACTIVE, a)
         for k in p["changes"]:
             cmd("sysctl", "-q", "-w", k + "=" + p["old"][k])
         raise
     print("已更新。保留原内核、队列、TCP 总内存和未涉及的参数。")
+
+
+def add_peer(role):
+    relay = role == "relay"
+    other = "落地" if relay else "中转"
+    here = NAMES[role]
+    a = active()
+    need(
+        a.get("role") == role and a.get("paths"),
+        f"仅限已配置的{here}。首次安装请用 {1 if relay else 2}。",
+    )
+    need(
+        not PENDING.exists() and state().get("phase") == "committed", "请先完成本机验收"
+    )
+    need(not TRIAL.exists() and not c.IW_STATE.exists(), "请先结束独立试验")
+    saved = {str(ipaddress.IPv4Address(r["ip"])) for r in a["paths"]}
+    need(len(saved) == len(a["paths"]), "现有清单含重复地址，请先核对")
+    need(len(saved) < 16, "已达 16 台对端上限，本次未测速")
+    print(f"已配置 {len(saved)} 台。保留历史速率和 RTT，只测新增的一台。")
+    if relay:
+        print("落地新装选 2，已装落地追加本中转选 11，已登记本中转选 3。")
+    else:
+        print(
+            "本机将等待新中转。新装中转选 1，已有中转追加本落地选 10，已登记本落地选 3。"
+        )
+    ips = parse_peers(input(f"新增{other} IPv4：").strip(), role)
+    need(len(ips) == 1, "每次追加一个 IPv4 地址")
+    peer = ips[0]
+    need(peer not in saved, "该地址已登记，未重复测速。选 9 查看记录。")
+    c.verify()
+    need(all(c.sha(f) == h for f, h in a["files"].items()), "原配置被外部修改，未测速")
+    dev = c.iface(peer)
+    need(dev in a["queues"], "新增线路未使用现有出口网卡，未测速")
+    if not yes(f"仅测 {peer} 并更新{here}？每端收发合计最多 1 GiB 载荷"):
+        return
+    row = run_pair(role, peer)
+    p = plan({"role": role, "rows": [row]}, a)
+    need(p["paths"][-1]["dev"] == dev, "测速期间出口网卡改变")
+    refresh(p, a)
+    print(f"✓ 已加入 {peer}，现有 {len(p['paths'])} 台。本机无需重启，选 9 查看清单。")
+
+
+def show_results():
+    paths = active().get("paths", [])
+    need(paths or LAST.exists(), "还没有测速记录")
+    if paths:
+        title(f"当前生效的对端（{len(paths)} 台）")
+        for r in paths:
+            stamp = (
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["sample_time"]))
+                if r.get("sample_time")
+                else "旧版记录，时间未知"
+            )
+            print(
+                f"  {r['ip']}  下载 {r['down']} / 上传 {r['up']} Mbps  RTT {r['ms']:.1f} ms  {stamp}"
+            )
+    if LAST.exists():
+        title("上一次常规测速批次（选项 1 / 2 / 3，追加不覆盖此记录）")
+        for r in c.load(LAST)["rows"]:
+            print(
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["time"])),
+                r["ip"],
+                f"下载 {r['down']} / 上传 {r['up']} Mbps",
+            )
 
 
 def resume_unit():
@@ -1528,12 +2826,29 @@ def start(role, repeat=False):
     if old.get("role") == role and (repeat or not a):
         peers = old.get("peers", peers)
     default = " ".join(peers)
+    extra = 10 if role == "relay" else 11
+    if a and not repeat:
+        print(f"当前操作会重测完整清单。仅新增一台请返回菜单选 {extra}。")
     raw = input(
-        ("落地 IPv4，多个用空格分隔" if role == "relay" else "中转 IPv4")
+        (
+            "落地 IPv4，多个用空格分隔"
+            if role == "relay"
+            else "中转 IPv4，多个用空格分隔"
+        )
         + (f" [{default}]" if default else "")
         + "："
     ).strip()
     peers = parse_peers(raw or default, role)
+    if a and not repeat:
+        need(set(sh.records()).issubset(set(peers)), "先用 14 解除即将移除的整形")
+        missing = {r["ip"] for r in a["paths"]} - set(peers)
+        if missing:
+            print(f"本次清单遗漏 {len(missing)} 台。仅新增请使用 {extra}。")
+            need(
+                input("确需移除遗漏的记录并重测完整新清单，请输入 REPLACE：").strip()
+                == "REPLACE",
+                "已取消，原清单未变",
+            )
     if PENDING.exists():
         need(c.load(PENDING)["role"] == role and not a, "请先完成已有部署")
     reuse = (
@@ -1598,7 +2913,12 @@ def diagnostic():
                 c.download("undo-download", None)
     else:
         peer = a["paths"][0]["ip"]
-        need(len(a["paths"]) == 1, "只支持单一中转目标")
+        if len(a["paths"]) > 1:
+            for n, path in enumerate(a["paths"], 1):
+                print(f"{n}. {path['ip']}  RTT {path['ms']:.1f} ms")
+            idx = int(input("选择一台中转的序号（一次仅一个窗口目标）："))
+            need(1 <= idx <= len(a["paths"]), "序号无效")
+            peer = a["paths"][idx - 1]["ip"]
         if yes(f"仅试用发往 {peer} 的 32 段窗口？15 分钟未保存自动撤销"):
             with locked():
                 c.download(
@@ -1625,9 +2945,107 @@ def memory():
             c.memory("trial-memory")
 
 
+def auto_peer():
+    a = active()
+    need(
+        a and state().get("phase") == "committed" and not PENDING.exists(),
+        "先在双方完成基础安装及选项 4 验收",
+    )
+    need(
+        not TRIAL.exists() and not c.IW_STATE.exists() and not sh.TEMP.exists(),
+        "请先结束 6 / 7 的试验或用 14 恢复",
+    )
+    c.verify()
+    role = a["role"]
+    paths = a["paths"]
+    title("下载与重传自动对照 · 先落地后中转，两端均选 12")
+    for i, p in enumerate(paths, 1):
+        print(f"  {i}. {p['ip']}   RTT {p['ms']:.1f} ms   历史下载 {p['down']} Mbps")
+    if len(paths) > 1:
+        answer = input(
+            "对端序号" + ("，全部输入 all" if role == "relay" else "") + "："
+        ).strip()
+        if answer != "all" or role != "relay":
+            i = int(answer)
+            need(1 <= i <= len(paths), "无效序号")
+            paths = [paths[i - 1]]
+    print("每条线路双向有效载荷预算。样本不足会放弃变更，预算不含重传和协议开销。")
+    cap = int(input("256 / 512 / 1024 / 2048 / 4096 MiB [1024]：").strip() or "1024")
+    need(cap in compare.CAPS, "预算不在可选范围内")
+    print(
+        f"{len(paths)} 条线路，本机载荷合计最多 {cap * len(paths)} MiB。测试可能短时跑满带宽。"
+    )
+    print(
+        "试验期间，落地发往所选中转 IP 的全部 IPv4 TCP 共用候选速率；达标后自动保存。"
+    )
+    if not yes("开始自动测试？"):
+        return
+    for p in paths:
+        peer = p["ip"]
+        need(c.iface(peer) == p["dev"], "出口改变")
+        print(f"正在配对 {peer} …")
+        compare.run(role, local_ip(peer), peer, cap, p["dev"], monitor())
+    print("完成。选 13 查看本机报告，选 14 在落地撤销指定对端的整形。")
+
+
+def reports():
+    paths = sorted(compare.REPORT.glob("*.json"), reverse=True)[:30]
+    need(paths, "尚无专项测试记录")
+    for i, path in enumerate(paths, 1):
+        r = c.load(path)
+        print(
+            i,
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(r["time"])),
+            r["peer"],
+            r["result"],
+            r["reason"],
+        )
+    no = int(input("查看报告序号 [1]：").strip() or "1")
+    need(1 <= no <= len(paths), "无效序号")
+    report = c.load(paths[no - 1])
+    for row in report["rows"]:
+        print(f"  {row['limit'] or '不限'} · {compare.describe(row)}")
+    compare.show(report)
+    print("文件", paths[no - 1])
+
+
+def manage():
+    need(active().get("role") == "landing", "请在落地机管理下载整形")
+    if sh.TEMP.exists():
+        if yes("有未完成试验，恢复最近已提交状态？"):
+            sh.finish(sh.trial()["token"])
+        return
+    db = sh.records()
+    if not db:
+        print("没有已保存的对端整形。")
+        return
+    peers = list(db)
+    for i, e in enumerate(db.values(), 1):
+        try:
+            sh.verify(e)
+            status = "生效"
+        except ERRORS as exc:
+            status = "未通过核对 " + str(exc)
+        print(f"{i}. {e['peer']} · {e['dev']} · {e['rate']} Mbps · {status}")
+    key = input("输入序号单独解除，输入 r 重建已保存规则，回车返回：").strip()
+    if not key:
+        return
+    if key == "r":
+        if yes("仅重建已保存的规则？"):
+            sh.restore()
+        return
+    idx = int(key)
+    need(1 <= idx <= len(peers), "无效序号")
+    peer = peers[idx - 1]
+    if yes(f"仅解除发往 {peer} 的整形，不改其他线路？"):
+        sh.remove(peer)
+        print("已解除。")
+
+
 def rollback():
     need(c.STATE.exists() or PENDING.exists(), "没有可回退的任务")
     if yes("取消安装、撤回本工具的全部调优，恢复旧内核为默认项？"):
+        sh.cleanup()
         finish_job()
         if c.ACTIVE.exists():
             c.undo()
@@ -1642,7 +3060,7 @@ def panel():
     a = active()
     st = state()
     title("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-    title("  TCP 网络优化   v2.1    XanMod LTS · BBRv3 · FQ")
+    title("  TCP 网络优化   v3.0    XanMod LTS · BBRv3 · FQ")
     print("  系统", platform.release(), "  ", os.cpu_count(), "vCPU")
     print(
         "  角色",
@@ -1652,6 +3070,8 @@ def panel():
         "  拥塞控制",
         c.read("/proc/sys/net/ipv4/tcp_congestion_control"),
     )
+    if sh.records():
+        print("  已整形", len(sh.records()), "条下载线路 · 选 14 管理")
     if PENDING.exists():
         print("  待完成任务 · 选 4 继续")
     if TRIAL.exists() or c.IW_STATE.exists():
@@ -1661,8 +3081,11 @@ def panel():
   3. 仅双向测速               4. 继续安装 / 重启后验收
   5. 状态与验证               6. 落地下载窗口试验
   7. TCP 总内存观察与试调     8. 撤销调优 / 回退内核
-  9. 上次测速                 0. 退出
-  配对顺序：先在落地选 2，再在中转选 1。""")
+  9. 线路清单与测速记录      10. 新增落地（仅测新 IP）
+ 11. 新增中转（仅测新 IP）   12. 下载提速与重传自动对照
+ 13. 前后对比与流量报告      14. 对端整形管理 / 单独解除
+  0. 退出
+  首次先落地 2 后中转 1。已验收线路两端选 12，先落地后中转。""")
 
 
 @contextmanager
@@ -1676,6 +3099,8 @@ def locked(name="lock"):
 
 
 def dispatch(k):
+    if sh.TEMP.exists() and k not in ("5", "8", "9", "13", "14"):
+        raise RuntimeError("有未结束的整形试验，请用 14 恢复")
     if k in ("1", "2"):
         start("relay" if k == "1" else "landing")
     elif k == "3":
@@ -1696,20 +3121,24 @@ def dispatch(k):
             print(p)
         print("配置检查不能替代真实业务验证。")
     elif k == "6":
+        need(not sh.records(), "请先解除对端整形，避免叠加试验")
         diagnostic()
     elif k == "7":
         memory()
     elif k == "8":
         rollback()
     elif k == "9":
-        need(LAST.exists(), "还没有测速记录")
-        data = c.load(LAST)
-        for r in data["rows"]:
-            print(
-                time.strftime("%F %T", time.localtime(r["time"])),
-                r["ip"],
-                f"下载 {r['down']} / 上传 {r['up']} Mbps",
-            )
+        show_results()
+    elif k == "10":
+        add_peer("relay")
+    elif k == "11":
+        add_peer("landing")
+    elif k == "12":
+        auto_peer()
+    elif k == "13":
+        reports()
+    elif k == "14":
+        manage()
     else:
         print("请输入菜单编号。")
 
@@ -1760,7 +3189,7 @@ if __name__ == "__main__":
     except ERRORS as e:
         sys.exit("错误：" + str(e))
 PY_MENU
-printf '%s  %s\n' 'bff0609a19e6c2f2f004fe62a8dd4f2346ad02334c1eb6baf11a272b6a23b267' "$tmp/menu.py" | sha256sum -c --status || fail '文件校验失败，请以二进制模式重新上传'
+printf '%s  %s\n' '55a86c26d64e251cd5d7244e840a5eb6402cdbd7e26310a7fe63be7f342ab5fd' "$tmp/menu.py" | sha256sum -c --status || fail '文件校验失败，请以二进制模式重新上传'
 /usr/bin/python3 -IB -X utf8 - "$tmp" <<'PY_CHECK'
 import sys, pathlib
 for file in pathlib.Path(sys.argv[1]).glob("*.py"):
@@ -1779,7 +3208,7 @@ fi
 exec /usr/bin/python3 -IB -X utf8 ./menu.py
 LAUNCHER
 chmod 700 "$tmp/tcp2"
-for file in core.py duplex.py menu.py; do
+for file in core.py duplex.py shaper.py compare.py menu.py; do
     mv -fT "$tmp/$file" "$base/$file"
 done
 mv -fT "$tmp/tcp2" "$launcher"
